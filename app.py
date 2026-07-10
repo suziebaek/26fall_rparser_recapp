@@ -1,4 +1,3 @@
-import io
 import os
 import tempfile
 
@@ -8,41 +7,53 @@ import streamlit as st
 from parser import parse_chapter_map, parse_question_doc, match_cell_id
 from xlsx_builder import build_workbook, WRAP_UP_COLUMNS
 
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_TEMPLATE_PATH = os.path.join(APP_DIR, "assets", "template.xlsx")
+DEFAULT_CHAPTER_PATH = os.path.join(APP_DIR, "assets", "chapter_def.docx")
+
 st.set_page_config(page_title="p-Learning 콘텐츠 적재 변환기", layout="wide")
 
 st.title("📚 워드 문제 → 엑셀(wrap_up_item) 변환기")
-st.caption("문제은행 워드 문서를 p-Learning 엑셀 적재 양식(wrap_up_item)에 맞게 자동 변환합니다.")
+st.caption("문제은행 워드 문서만 올리면, 정해진 챕터/셀 구조에 맞춰 엑셀 적재 양식으로 자동 변환합니다.")
 
 with st.sidebar:
-    st.header("1. 기준 파일 업로드")
-    template_file = st.file_uploader("엑셀 템플릿 (_v2__content_sample.xlsx 형식)", type=["xlsx"])
-    chapter_file = st.file_uploader("챕터/셀 정의 문서 (FG_H_챕터.docx 형식)", type=["docx"])
-    level = st.selectbox("이 챕터문서의 level", ["H", "E"], index=0)
-
-    st.header("2. 문제 문서 업로드")
+    st.header("문제 문서 업로드")
     question_files = st.file_uploader(
         "문제은행 워드 문서 (여러 개 선택 가능)", type=["docx"], accept_multiple_files=True
     )
-
-    st.header("3. 기본값")
     default_level_scope = st.selectbox("level_scope 기본값", ["H", "E", "HE"], index=0)
-
     run = st.button("🔄 변환 실행", type="primary", use_container_width=True)
+
+    with st.expander("⚙️ 고급 설정 (템플릿/챕터 구조가 바뀐 경우에만 사용)"):
+        st.caption("기본적으로 앱에 내장된 최신 엑셀 템플릿과 챕터/셀 정의 문서를 사용합니다. "
+                   "구조가 바뀌었을 때만 아래에 새 파일을 올려 이번 변환에 한해 덮어쓸 수 있습니다.")
+        template_override = st.file_uploader("엑셀 템플릿 덮어쓰기 (.xlsx)", type=["xlsx"], key="tmpl_override")
+        chapter_override = st.file_uploader("챕터/셀 정의 문서 덮어쓰기 (.docx)", type=["docx"], key="chap_override")
+        level = st.selectbox("챕터 문서의 level", ["H", "E"], index=0)
 
 if "result" not in st.session_state:
     st.session_state.result = None
 
 if run:
-    if not template_file or not chapter_file or not question_files:
-        st.error("엑셀 템플릿, 챕터 정의 문서, 문제 문서를 모두 업로드해 주세요.")
+    if not question_files:
+        st.error("문제은행 워드 문서를 1개 이상 업로드해 주세요.")
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            chapter_path = os.path.join(tmp, "chapter.docx")
-            with open(chapter_path, "wb") as f:
-                f.write(chapter_file.getbuffer())
+            if chapter_override is not None:
+                chapter_path = os.path.join(tmp, "chapter.docx")
+                with open(chapter_path, "wb") as f:
+                    f.write(chapter_override.getbuffer())
+            else:
+                chapter_path = DEFAULT_CHAPTER_PATH
+
+            if template_override is not None:
+                template_path = os.path.join(tmp, "template.xlsx")
+                with open(template_path, "wb") as f:
+                    f.write(template_override.getbuffer())
+            else:
+                template_path = DEFAULT_TEMPLATE_PATH
 
             chapters, cells, lookup = parse_chapter_map(chapter_path, level=level)
-            cell_level_map = {c["cell_id"]: c["level"] for c in cells}
 
             wrap_up_rows = []
             unmatched = []
@@ -85,10 +96,6 @@ if run:
                     row["_source_file"] = qf.name
                     wrap_up_rows.append(row)
 
-            template_path = os.path.join(tmp, "template.xlsx")
-            with open(template_path, "wb") as f:
-                f.write(template_file.getbuffer())
-
             output_path = os.path.join(tmp, "output.xlsx")
             build_workbook(
                 template_path, chapters, cells,
@@ -114,7 +121,7 @@ if result:
     )
 
     if result["unmatched"]:
-        st.warning("⚠️ cell_id 매칭에 실패한 문서가 있습니다. 챕터/셀 이름 표기를 확인해 주세요.")
+        st.warning("⚠️ cell_id 매칭에 실패한 문서가 있습니다. 문서 첫 줄의 챕터/셀 이름 표기를 확인해 주세요.")
         st.dataframe(pd.DataFrame(result["unmatched"]), use_container_width=True)
 
     st.subheader("wrap_up_item 미리보기")
@@ -129,14 +136,18 @@ if result:
         type="primary",
     )
 else:
-    st.info("왼쪽에서 파일을 업로드하고 '변환 실행'을 눌러주세요.")
+    st.info("왼쪽에서 문제은행 워드 문서를 업로드하고 '변환 실행'을 눌러주세요.")
     st.markdown("""
-**필요 파일**
-1. 엑셀 템플릿 — `_v2__content_sample.xlsx` 형식 (chapter/cell/wrap_up_item 시트 포함)
-2. 챕터/셀 정의 문서 — `FG_H_챕터.docx` 형식 (`CHAPTER NN 제목` / `CELL N 이름`)
-3. 문제은행 워드 문서 — `생성 정보: 챕터 > 셀 > 설명` 헤더로 시작하는 문서, 여러 개 업로드 가능
+**기본 동작**
+- 엑셀 템플릿과 챕터/셀 정의 문서는 앱에 내장되어 있어 따로 올릴 필요가 없습니다.
+- 문제은행 워드 문서만 올리면, 문서 첫 줄 `생성 정보: 챕터명 > 셀명 > 설명`을 읽어
+  내장된 챕터/셀 정의에서 자동으로 cell_id를 찾아 매칭합니다.
 
 **현재 지원 범위**
 - 객관식(multiple_choice) 문제 자동 파싱 (🚨 검수 플래그는 무시하고 본문만 추출)
-- 단답형(short_answer) / 영작(essay) 문제는 아직 실제 샘플 문서가 없어 자동 파싱 로직이 없습니다. 예시 문서를 주시면 추가하겠습니다.
+- 단답형(short_answer) / 영작(essay) 문제는 아직 실제 샘플 문서가 없어 자동 파싱 로직이 없습니다.
+
+**템플릿/챕터 구조가 바뀌었다면**
+- 사이드바 "⚙️ 고급 설정"에서 새 파일을 올리면 이번 변환에 한해 내장 파일 대신 사용됩니다.
+- 계속 새 버전을 기본으로 쓰려면 `assets/template.xlsx`, `assets/chapter_def.docx` 파일을 교체해 주세요.
 """)
