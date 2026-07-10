@@ -91,15 +91,10 @@ if run:
                         "content_text_prompt": q.get("content_text_prompt"),
                         "explanation": q.get("explanation"),
                     })
-                    row["_source_file"] = qf.name
                     wrap_up_rows.append(row)
 
             output_path = os.path.join(tmp, "output.xlsx")
-            build_workbook(
-                template_path, chapters, cells,
-                [{k: v for k, v in r.items() if k != "_source_file"} for r in wrap_up_rows],
-                output_path,
-            )
+            build_workbook(template_path, chapters, cells, wrap_up_rows, output_path)
             with open(output_path, "rb") as f:
                 output_bytes = f.read()
 
@@ -150,4 +145,3 @@ else:
 - 계속 새 버전을 기본으로 쓰려면 `assets/template.xlsx`, `assets/chapter_def.docx`를 교체한 뒤
   `python build_assets.py`를 실행해 `assets_data.py`를 다시 생성하고 함께 배포하세요.
 """)
-
