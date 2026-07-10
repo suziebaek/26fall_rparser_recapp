@@ -6,14 +6,20 @@ CIRCLED_LETTER = "ⓐⓑⓒⓓⓔⓕⓖⓗⓘⓙⓚⓛⓜⓝⓞⓟ"
 
 DIFFICULTY_MAP = {"상": "H", "중": "M", "하": "L"}
 
+STEM_END_RE = re.compile(r"(고르시오\.?|것은[?？]?|것을[?？]?)\s*$")
+DIFF_RE = re.compile(r"^【?\s*난이도\s*[:：]?\s*(상|중|하)\s*】?")
+DIFF_BRACKET_RE = re.compile(r"^【\s*(상|중|하)\s*】")
+PURE_NUM_MARKER_RE = re.compile(r"^\d+\.?\s*$")
+ANSWER_HEADING_RE = re.compile(r"^\[?\s*정답\s*(및|/)?\s*해설\s*\]?\s*[:：]?$")
+
 
 def parse_chapter_map(docx_path, level="H"):
     """FG_H_챕터.docx 형식(CHAPTER NN 제목 / CELL N 이름)을 파싱해서
     chapter/cell 레코드 목록과, (챕터제목, 셀이름) -> ids 매핑 딕셔너리를 반환한다."""
     doc = Document(docx_path)
-    chapters = []  # dict: chapter_id, level, chapter_no, title, textbook_pages
-    cells = []     # dict: cell_id, chapter_id, cell_order, name, description, level
-    lookup = {}    # (chapter_title_norm, cell_name_norm) -> (chapter_id, cell_id)
+    chapters = []
+    cells = []
+    lookup = {}  # (chapter_title_norm, cell_name_norm) -> (chapter_id, cell_id)
 
     cur_chapter_id = None
     cur_chapter_title = None
@@ -58,29 +64,52 @@ def _norm(s):
 
 
 def match_cell_id(chapter_title, cell_name, lookup):
-    """생성 정보 헤더에서 뽑은 챕터/셀 명칭을 매핑 딕셔너리에서 최대한 유사 매칭."""
-    key = (_norm(chapter_title), _norm(cell_name))
-    if key in lookup:
-        return lookup[key]
-    # 완전일치 실패 시 부분포함 매칭 시도
-    for (ct, cn), ids in lookup.items():
-        if (_norm(chapter_title) in ct or ct in _norm(chapter_title)) and \
-           (_norm(cell_name) in cn or cn in _norm(cell_name)):
-            return ids
+    """생성 정보/문서 제목에서 뽑은 챕터·셀 명칭을 매핑 딕셔너리에서 최대한 유사 매칭한다.
+    chapter_title이 없으면(자유형식 문서) 셀 이름만으로 유일하게 매칭되는 항목을 찾는다."""
+    norm_cell = _norm(cell_name)
+
+    if chapter_title:
+        key = (_norm(chapter_title), norm_cell)
+        if key in lookup:
+            return lookup[key]
+        for (ct, cn), ids in lookup.items():
+            if (_norm(chapter_title) in ct or ct in _norm(chapter_title)) and \
+               (norm_cell in cn or cn in norm_cell):
+                return ids
+
+    # 챕터명이 없거나 위에서 못 찾은 경우: 셀 이름만으로 유일 매칭 시도
+    candidates = [ids for (ct, cn), ids in lookup.items() if cn == norm_cell]
+    if not candidates:
+        candidates = [ids for (ct, cn), ids in lookup.items() if norm_cell and (norm_cell in cn or cn in norm_cell)]
+    if len(candidates) == 1:
+        return candidates[0]
     return None, None
 
 
 def parse_question_doc(docx_path):
-    """문제은행 docx(예: 동사의_종류_자동사_...) 파일 하나를 파싱해서
-    {'header': {...}, 'questions': [ {...wrap_up_item 필드...}, ... ]} 반환."""
+    """문제은행 docx 파일 하나를 파싱해서 {'header': {...}, 'questions': [...]} 반환.
+    '생성 정보:' 헤더가 있는 정형 포맷과, 그렇지 않은 자유 포맷을 모두 지원한다."""
     doc = Document(docx_path)
-    paras = [p.text for p in doc.paragraphs]
+    paragraphs = [p.text for p in doc.paragraphs]
 
+    has_legacy_marker = any(
+        re.match(r"^생성\s*정보\s*[:：]", p.strip()) for p in paragraphs if p.strip()
+    )
+    if has_legacy_marker:
+        return _parse_legacy_format(paragraphs)
+    return _parse_freeform_format(paragraphs)
+
+
+# ---------------------------------------------------------------------------
+# 정형 포맷: '생성 정보: 챕터 > 셀 > 설명' + '문제 N.' 블록 단위
+# ---------------------------------------------------------------------------
+
+def _parse_legacy_format(paragraphs):
     header = {"chapter_title": None, "cell_name": None, "sub_desc": None}
     questions = []
     cur_difficulty = None
 
-    for text in paras:
+    for text in paragraphs:
         if not text.strip():
             continue
 
@@ -98,17 +127,17 @@ def parse_question_doc(docx_path):
         if re.match(r"^난이도\s*[:：]", text):
             continue
 
-        m = re.match(r"^【\s*(상|중|하)\s*】", text)
+        m = DIFF_BRACKET_RE.match(text)
         if m:
             cur_difficulty = DIFFICULTY_MAP[m.group(1)]
             continue
 
         if re.match(r"^문제\s*\d+", text) or re.search(r"문제\s*\d+\.", text):
-            q = _parse_single_question(text, cur_difficulty)
+            q = _parse_legacy_question(text, cur_difficulty)
             if q:
                 questions.append(q)
 
-    return {"header": header, "questions": questions}
+    return {"header": header, "questions": questions, "warnings": []}
 
 
 def _strip_review_flag(text):
@@ -119,9 +148,9 @@ def _strip_review_flag(text):
     return text[m.start():]
 
 
-def _parse_single_question(raw_text, difficulty):
+def _parse_legacy_question(raw_text, difficulty):
     text = _strip_review_flag(raw_text).strip()
-    text = text.rstrip("-").strip()  # 문서 구분용 '---' 제거
+    text = text.rstrip("-").strip()
 
     m = re.match(r"^문제\s*\d+\.\s*\n?(.*)", text, re.S)
     if not m:
@@ -145,52 +174,140 @@ def _parse_single_question(raw_text, difficulty):
     content_question = parts[0].strip()
     remainder = parts[1].strip() if len(parts) > 1 else ""
 
-    first_choice_idx = None
-    for ch in CIRCLED_NUM:
-        idx = remainder.find(ch)
-        if idx != -1 and (first_choice_idx is None or idx < first_choice_idx):
-            first_choice_idx = idx
-
-    content_text_prompt = remainder[:first_choice_idx].strip() if first_choice_idx is not None else remainder
+    content_text_prompt, options_text = _split_stem_and_options(remainder)
     content_text_prompt = re.sub(r"^\(A\)\s*/\s*\(B\)\s*/\s*\(C\)\s*$", "", content_text_prompt, flags=re.M).strip()
-    options_text = remainder[first_choice_idx:] if first_choice_idx is not None else ""
 
+    choices = _resolve_choices(options_text, content_text_prompt)
+    content_answer = CIRCLED_NUM.index(answer_symbol) + 1 if answer_symbol else None
+
+    return _make_question(difficulty, content_question, content_text_prompt or None,
+                           choices, content_answer, explanation or None)
+
+
+# ---------------------------------------------------------------------------
+# 자유 포맷: '생성 정보:' 헤더 없이, 문항이 줄 단위로 이어지는 문서
+# 각 문항의 시작은 '~것은?' / '~고르시오.' 로 끝나는 지시문 줄로 판별한다.
+# ---------------------------------------------------------------------------
+
+def _parse_freeform_format(paragraphs):
+    lines = []
+    for p in paragraphs:
+        for sub in p.split("\n"):
+            sub = sub.strip()
+            if sub:
+                lines.append(sub)
+
+    if not lines:
+        return {"header": {"chapter_title": None, "cell_name": None, "sub_desc": None}, "questions": [], "warnings": []}
+
+    header = {"chapter_title": None, "cell_name": lines[0], "sub_desc": None}
+    body_lines = lines[1:]
+
+    blocks = []
+    cur_difficulty = None
+    current_lines = []
+
+    def flush():
+        if current_lines:
+            blocks.append((cur_difficulty, list(current_lines)))
+            current_lines.clear()
+
+    for raw_line in body_lines:
+        m = DIFF_RE.match(raw_line)
+        if m:
+            flush()
+            cur_difficulty = DIFFICULTY_MAP[m.group(1)]
+            continue
+        if PURE_NUM_MARKER_RE.match(raw_line):
+            continue
+        if ANSWER_HEADING_RE.match(raw_line):
+            continue
+
+        line = re.sub(r"^\d+\.\s*", "", raw_line)
+        if STEM_END_RE.search(line) and current_lines:
+            flush()
+        current_lines.append(line)
+    flush()
+
+    questions = []
+    warnings = []
+    for difficulty, blines in blocks:
+        q = _parse_freeform_block(blines, difficulty)
+        if q:
+            questions.append(q)
+        else:
+            preview = " ".join(blines)[:40]
+            warnings.append(f"정답 표기를 찾을 수 없어 제외된 문항: \"{preview}...\"")
+
+    return {"header": header, "questions": questions, "warnings": warnings}
+
+
+def _parse_freeform_block(blines, difficulty):
+    # (A)/(B)/(C) 라벨만 있는 줄(예: "(A)                          (B)")은 노이즈이므로 제거
+    label_only_re = re.compile(r"^\(A\)\s*(\(B\)\s*)?(\(C\)\s*)?$")
+    blines = [ln for ln in blines if not label_only_re.match(ln.strip())]
+
+    text = "\n".join(blines).strip()
+
+    m = re.search(r"정답\s*[:：]\s*\n?\s*([①②③④⑤])", text)
+    if not m:
+        return None
+    stem_and_options = text[: m.start()].strip()
+    after = text[m.end():]
+    answer_symbol = m.group(1)
+
+    me = re.search(r"해설\s*[:：]\s*\n?", after)
+    if me:
+        explanation = after[me.end():].strip()
+        explanation = re.sub(r"^\[정답\s*해설\]\s*[:：]\s*", "", explanation)
+    else:
+        explanation = after.strip()
+    explanation = explanation.strip("- \n")
+
+    content_question, options_text = _split_stem_and_options(stem_and_options)
+
+    choices = _resolve_choices(options_text, None)
+    content_answer = CIRCLED_NUM.index(answer_symbol) + 1
+
+    return _make_question(difficulty, content_question, None, choices, content_answer, explanation or None)
+
+
+# ---------------------------------------------------------------------------
+# 공통 헬퍼
+# ---------------------------------------------------------------------------
+
+def _split_stem_and_options(text):
+    """텍스트에서 첫 원문자(①~⑤)가 나오는 지점을 기준으로 (보기/지문, 보기이후) 를 분리."""
+    first_idx = None
+    for ch in CIRCLED_NUM:
+        idx = text.find(ch)
+        if idx != -1 and (first_idx is None or idx < first_idx):
+            first_idx = idx
+    if first_idx is None:
+        return text.strip(), ""
+    return text[:first_idx].strip(), text[first_idx:]
+
+
+def _resolve_choices(options_text, passage_text):
     choices = _split_circled(options_text, CIRCLED_NUM)
 
     letter_map = {}
-    if content_text_prompt:
-        for line in content_text_prompt.split("\n"):
+    if passage_text:
+        for line in passage_text.split("\n"):
             line = line.strip()
             if line and line[0] in CIRCLED_LETTER:
                 letter_map[line[0]] = line[1:].strip()
 
-    resolved_choices = []
+    resolved = []
     for c in choices:
         c = c.strip()
         if len(c) == 1 and c in CIRCLED_LETTER and c in letter_map:
-            resolved_choices.append(letter_map[c])
+            resolved.append(letter_map[c])
         else:
-            resolved_choices.append(c)
-    while len(resolved_choices) < 5:
-        resolved_choices.append(None)
-
-    content_answer = None
-    if answer_symbol:
-        content_answer = CIRCLED_NUM.index(answer_symbol) + 1
-
-    return {
-        "difficulty": difficulty,
-        "question_type": "multiple_choice",
-        "content_question": content_question,
-        "content_text_prompt": content_text_prompt or None,
-        "content_choice_1": resolved_choices[0],
-        "content_choice_2": resolved_choices[1],
-        "content_choice_3": resolved_choices[2],
-        "content_choice_4": resolved_choices[3],
-        "content_choice_5": resolved_choices[4],
-        "content_answer": content_answer,
-        "explanation": explanation or None,
-    }
+            resolved.append(c)
+    while len(resolved) < 5:
+        resolved.append(None)
+    return resolved
 
 
 def _split_circled(text, markers):
@@ -206,3 +323,19 @@ def _split_circled(text, markers):
         if p:
             out.append(p)
     return out
+
+
+def _make_question(difficulty, content_question, content_text_prompt, choices, content_answer, explanation):
+    return {
+        "difficulty": difficulty,
+        "question_type": "multiple_choice",
+        "content_question": content_question,
+        "content_text_prompt": content_text_prompt,
+        "content_choice_1": choices[0],
+        "content_choice_2": choices[1],
+        "content_choice_3": choices[2],
+        "content_choice_4": choices[3],
+        "content_choice_5": choices[4],
+        "content_answer": content_answer,
+        "explanation": explanation,
+    }
