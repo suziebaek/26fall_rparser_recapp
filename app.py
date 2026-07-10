@@ -1,3 +1,5 @@
+import base64
+import io
 import os
 import tempfile
 
@@ -6,10 +8,17 @@ import streamlit as st
 
 from parser import parse_chapter_map, parse_question_doc, match_cell_id
 from xlsx_builder import build_workbook, WRAP_UP_COLUMNS
+from assets_data import TEMPLATE_XLSX_B64, CHAPTER_DEF_DOCX_B64
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TEMPLATE_PATH = os.path.join(APP_DIR, "assets", "template.xlsx")
-DEFAULT_CHAPTER_PATH = os.path.join(APP_DIR, "assets", "chapter_def.docx")
+
+
+def default_template_bytes():
+    return io.BytesIO(base64.b64decode(TEMPLATE_XLSX_B64))
+
+
+def default_chapter_bytes():
+    return io.BytesIO(base64.b64decode(CHAPTER_DEF_DOCX_B64))
 
 st.set_page_config(page_title="p-Learning 콘텐츠 적재 변환기", layout="wide")
 
@@ -39,19 +48,8 @@ if run:
         st.error("문제은행 워드 문서를 1개 이상 업로드해 주세요.")
     else:
         with tempfile.TemporaryDirectory() as tmp:
-            if chapter_override is not None:
-                chapter_path = os.path.join(tmp, "chapter.docx")
-                with open(chapter_path, "wb") as f:
-                    f.write(chapter_override.getbuffer())
-            else:
-                chapter_path = DEFAULT_CHAPTER_PATH
-
-            if template_override is not None:
-                template_path = os.path.join(tmp, "template.xlsx")
-                with open(template_path, "wb") as f:
-                    f.write(template_override.getbuffer())
-            else:
-                template_path = DEFAULT_TEMPLATE_PATH
+            chapter_path = chapter_override if chapter_override is not None else default_chapter_bytes()
+            template_path = template_override if template_override is not None else default_template_bytes()
 
             chapters, cells, lookup = parse_chapter_map(chapter_path, level=level)
 
@@ -149,5 +147,7 @@ else:
 
 **템플릿/챕터 구조가 바뀌었다면**
 - 사이드바 "⚙️ 고급 설정"에서 새 파일을 올리면 이번 변환에 한해 내장 파일 대신 사용됩니다.
-- 계속 새 버전을 기본으로 쓰려면 `assets/template.xlsx`, `assets/chapter_def.docx` 파일을 교체해 주세요.
+- 계속 새 버전을 기본으로 쓰려면 `assets/template.xlsx`, `assets/chapter_def.docx`를 교체한 뒤
+  `python build_assets.py`를 실행해 `assets_data.py`를 다시 생성하고 함께 배포하세요.
 """)
+
