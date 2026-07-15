@@ -12,6 +12,43 @@ DIFF_BRACKET_RE = re.compile(r"^【\s*(상|중|하)\s*】")
 PURE_NUM_MARKER_RE = re.compile(r"^\d+\.?\s*$")
 ANSWER_HEADING_RE = re.compile(r"^\[?\s*정답\s*(및|/)?\s*해설\s*\]?\s*[:：]?$")
 
+# 해설 본문 앞에 붙는 라벨성 문구를 제거하기 위한 패턴.
+# 예: '정답 해설:', '[정답 해설]:', '[해설]', '정답 해설 (③번이 틀린 이유):', 'ⓑ 해설:', '①번이 틀린 이유:'
+# 줄 맨 앞에서 '(선택지 표시) + (해설 또는 이유 계열 단어) + 대괄호/콜론'으로 끝나는 부분만 라벨로 보고 제거하며,
+# 그 뒤에 바로 이어지는 실제 설명 본문은 그대로 남긴다.
+_EXPLANATION_LABEL_PREFIX_RE = re.compile(
+    r"(?m)^[ \t]*(?:[ⓐ-ⓩ①-⑩]|\d+\s*번)?[ \t]*"
+    r"(?:"
+    r"\[\s*(?:정답\s*)?(?:및\s*)?해설\s*(?:\([^)]{0,40}\))?\s*\]"                                  # [해설] / [정답 해설] / [정답 및 해설(...)]
+    r"|(?:정답\s*)?(?:및\s*)?해설\s*(?:\([^)]{0,40}\))?\s*[:：]"                                     # 해설: / 정답 해설(...): 
+    r"|(?:문장|선택지|보기)?\s*(?:이|가)?\s*(?:틀린|잘못된|올바르지\s*않은)\s*이유\s*(?:\([^)]{0,40}\))?\s*[:：]"  # N번이 틀린 이유:
+    r")[ \t]*[:：]?[ \t]*"
+)
+
+
+def _strip_stray_brackets(text):
+    """'[정답: X] [해설: ...]' 처럼 정답/해설이 대괄호로 감싸져 있던 흔적으로 남는,
+    짝이 맞지 않는 대괄호 찌꺼기를 앞/뒤에서 제거한다."""
+    text = re.sub(r"^[\s\]]+", "", text)
+    while text.endswith("]") and text.count("[") < text.count("]"):
+        text = text[:-1].rstrip()
+    return text
+
+
+def _clean_explanation(after_answer_text):
+    """정답 기호 뒤에 오는 텍스트에서 '해설:' 라벨을 찾아 그 뒤 본문만 취하고,
+    본문 안에 남아있는 '[해설]' / '정답 해설(...):' / 'N번이 틀린 이유:' 같은 라벨 문구,
+    그리고 대괄호 표기의 잔여 찌꺼기도 제거한다."""
+    text = _strip_stray_brackets(after_answer_text)
+
+    me = re.search(r"해설\s*[:：\]]\s*\n?", text)
+    explanation = text[me.end():].strip() if me else text.strip()
+
+    explanation = _EXPLANATION_LABEL_PREFIX_RE.sub("", explanation)
+    explanation = _strip_stray_brackets(explanation)
+    explanation = explanation.strip().strip("-").strip()
+    return explanation
+
 
 def parse_chapter_map(docx_path, level="H"):
     """FG_H_챕터.docx 형식(CHAPTER NN 제목 / CELL N 이름)을 파싱해서
@@ -199,11 +236,7 @@ def _parse_legacy_question(raw_text, difficulty):
     explanation = ""
     if m:
         after_answer = body[m.end():]
-        me = re.search(r"해설\s*[:：]\s*\n?", after_answer)
-        if me:
-            explanation = after_answer[me.end():].strip()
-            explanation = re.sub(r"^\[정답\s*해설\]\s*[:：]\s*", "", explanation)
-        explanation = explanation.strip().strip("-").strip()
+        explanation = _clean_explanation(after_answer)
 
     parts = question_and_choices.split("\n\n", 1)
     content_question = parts[0].strip()
@@ -334,13 +367,7 @@ def _parse_freeform_block(blines, difficulty):
     after = text[m.end():]
     answer_symbol = m.group(1)
 
-    me = re.search(r"해설\s*[:：]\s*\n?", after)
-    if me:
-        explanation = after[me.end():].strip()
-        explanation = re.sub(r"^\[정답\s*해설\]\s*[:：]\s*", "", explanation)
-    else:
-        explanation = after.strip()
-    explanation = explanation.strip("- \n")
+    explanation = _clean_explanation(after)
 
     # 첫 줄은 지시문(content_question), 그 다음 줄부터 첫 원문자(①②③...) 직전까지는
     # 지문/본문(content_text_prompt)이다. 지금까지는 이 둘을 나누지 않고 통째로
