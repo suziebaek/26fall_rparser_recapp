@@ -59,8 +59,24 @@ def parse_chapter_map(docx_path, level="H"):
     return chapters, cells, lookup
 
 
+# 로마숫자 유니코드(Ⅰ Ⅱ Ⅲ ... / ⅰ ⅱ ⅲ ...)를 일반 알파벳(I II III ...)으로 통일해서 비교한다.
+# chapter_def.docx는 로마숫자 유니코드로, 실제 문제 문서는 일반 알파벳 I/II/III로 적혀 있는 경우가 많아
+# 이 변환 없이는 사람 눈에 같은 이름이라도 매칭에 실패한다.
+_ROMAN_NUMERAL_MAP = {
+    "Ⅰ": "I", "Ⅱ": "II", "Ⅲ": "III", "Ⅳ": "IV", "Ⅴ": "V",
+    "Ⅵ": "VI", "Ⅶ": "VII", "Ⅷ": "VIII", "Ⅸ": "IX", "Ⅹ": "X",
+    "ⅰ": "I", "ⅱ": "II", "ⅲ": "III", "ⅳ": "IV", "ⅴ": "V",
+    "ⅵ": "VI", "ⅶ": "VII", "ⅷ": "VIII", "ⅸ": "IX", "ⅹ": "X",
+}
+
+
 def _norm(s):
-    return re.sub(r"\s+", "", s or "").lower()
+    if not s:
+        return ""
+    for roman, latin in _ROMAN_NUMERAL_MAP.items():
+        s = s.replace(roman, latin)
+    s = re.sub(r"\s+", "", s)
+    return s.lower()
 
 
 def match_cell_id(chapter_title, cell_name, lookup):
@@ -83,6 +99,25 @@ def match_cell_id(chapter_title, cell_name, lookup):
         candidates = [ids for (ct, cn), ids in lookup.items() if norm_cell and (norm_cell in cn or cn in norm_cell)]
     if len(candidates) == 1:
         return candidates[0]
+    return None, None
+
+
+FILENAME_CH_CELL_RE = re.compile(r"[Cc][Hh]\s*(\d+)\s*[Cc]\s*(\d+)")
+
+
+def match_cell_id_from_filename(filename, level, valid_cell_ids):
+    """문서 첫 줄에 셀 이름이 없는 등 이름 기반 매칭이 실패했을 때 쓰는 보조 매칭.
+    'Ch1C3_타동사_II_H.docx' 처럼 파일명에 챕터/셀 번호가 박혀 있는 경우 이를 읽어
+    chapter_id/cell_id를 직접 구성하고, chapter_def에 실제로 존재하는 id인지 검증한다."""
+    m = FILENAME_CH_CELL_RE.search(filename or "")
+    if not m:
+        return None, None
+    chapter_no = int(m.group(1))
+    cell_order = int(m.group(2))
+    chapter_id = f"GR-{level}-CH{chapter_no:02d}"
+    cell_id = f"{chapter_id}-C{cell_order}"
+    if cell_id in valid_cell_ids:
+        return chapter_id, cell_id
     return None, None
 
 
@@ -186,33 +221,67 @@ def _parse_legacy_question(raw_text, difficulty):
 
 # ---------------------------------------------------------------------------
 # 자유 포맷: '생성 정보:' 헤더 없이, 문항이 줄 단위로 이어지는 문서
-# 각 문항의 시작은 '~것은?' / '~고르시오.' 로 끝나는 지시문 줄로 판별한다.
+#
+# 문항 경계는 두 가지 신호로 판단한다:
+#   1) 이미 '정답'까지 다 나온 블록 뒤에 빈 줄이 나오면 그 지점에서 끊는다.
+#      (지시문↔지문 사이, 지문↔보기 사이의 빈 줄은 아직 '정답'이 안 나왔으므로 끊지 않는다)
+#   2) 정답까지 다 나온 상태에서 "N." 로 시작하는 새 번호가 나오면 (빈 줄이 없어도) 끊는다.
+# 예전에는 '~것은?' / '~고르시오.' 로 끝나는 줄만 새 문항 시작으로 인식했는데,
+# '~몇 개인가?' / '~문장은?' 처럼 다른 어미로 끝나는 지시문은 놓쳐서 두 문항이 하나로
+# 합쳐지고, 그 결과 뒤 문항의 정답/해설이 앞 문항 설명에 파묻혀 통째로 유실되는 문제가 있었다.
 # ---------------------------------------------------------------------------
 
+ANSWER_MARK_RE = re.compile(r"정답")
+NEW_NUMBERED_STEM_RE = re.compile(r"^\d+\.\s*\S")
+
+
 def _parse_freeform_format(paragraphs):
-    lines = []
+    raw_lines = []
     for p in paragraphs:
         for sub in p.split("\n"):
-            sub = sub.strip()
-            if sub:
-                lines.append(sub)
+            raw_lines.append(sub.strip())
 
-    if not lines:
+    # 맨 앞의 빈 줄은 제거하고, 첫 실제 줄을 셀 이름(header)로 사용한다.
+    while raw_lines and not raw_lines[0]:
+        raw_lines.pop(0)
+
+    if not raw_lines:
         return {"header": {"chapter_title": None, "cell_name": None, "sub_desc": None}, "questions": [], "warnings": []}
 
-    header = {"chapter_title": None, "cell_name": lines[0], "sub_desc": None}
-    body_lines = lines[1:]
+    first_line = raw_lines[0]
+    looks_like_cell_name = not (
+        DIFF_RE.match(first_line)
+        or NEW_NUMBERED_STEM_RE.match(first_line)
+        or PURE_NUM_MARKER_RE.match(first_line)
+    )
+    if looks_like_cell_name:
+        header = {"chapter_title": None, "cell_name": first_line, "sub_desc": None}
+        body_lines = raw_lines[1:]
+    else:
+        # 첫 줄이 셀 이름이 아니라 난이도/문제 번호로 곧장 시작하는 문서.
+        # 셀 이름으로 잘못 소비하지 않고(그러면 난이도 마커까지 유실된다) 그대로 본문으로 취급한다.
+        header = {"chapter_title": None, "cell_name": None, "sub_desc": None}
+        body_lines = raw_lines
 
     blocks = []
     cur_difficulty = None
     current_lines = []
+    seen_answer = False
 
     def flush():
+        nonlocal seen_answer
         if current_lines:
             blocks.append((cur_difficulty, list(current_lines)))
             current_lines.clear()
+        seen_answer = False
 
     for raw_line in body_lines:
+        if not raw_line:
+            # 정답까지 다 나온 뒤의 빈 줄만 문항 경계로 취급한다.
+            if seen_answer:
+                flush()
+            continue
+
         m = DIFF_RE.match(raw_line)
         if m:
             flush()
@@ -223,10 +292,19 @@ def _parse_freeform_format(paragraphs):
         if ANSWER_HEADING_RE.match(raw_line):
             continue
 
-        line = re.sub(r"^\d+\.\s*", "", raw_line)
-        if STEM_END_RE.search(line) and current_lines:
+        # 정답까지 다 나온 상태에서 새 번호("N.")가 시작되면 빈 줄이 없어도 문항 경계로 취급한다.
+        if seen_answer and current_lines and NEW_NUMBERED_STEM_RE.match(raw_line):
             flush()
+
+        line = re.sub(r"^\d+\.\s*", "", raw_line)
+
+        # 안전장치: 정답까지 나온 상태에서 옛 방식대로 지시문 종결 어미를 만나도 경계로 취급한다.
+        if seen_answer and current_lines and STEM_END_RE.search(line):
+            flush()
+
         current_lines.append(line)
+        if ANSWER_MARK_RE.search(raw_line):
+            seen_answer = True
     flush()
 
     questions = []
@@ -264,12 +342,26 @@ def _parse_freeform_block(blines, difficulty):
         explanation = after.strip()
     explanation = explanation.strip("- \n")
 
-    content_question, options_text = _split_stem_and_options(stem_and_options)
+    # 첫 줄은 지시문(content_question), 그 다음 줄부터 첫 원문자(①②③...) 직전까지는
+    # 지문/본문(content_text_prompt)이다. 지금까지는 이 둘을 나누지 않고 통째로
+    # content_question에 넣고 있어서 content_text_prompt가 항상 비어 있었다.
+    stem_lines = stem_and_options.split("\n")
+    content_question = stem_lines[0].strip()
+    remainder = "\n".join(stem_lines[1:]).strip()
 
-    choices = _resolve_choices(options_text, None)
+    # 지문 없이 지시문 줄 자체에 보기(①②③...)까지 이어 붙어 있는 경우를 보정한다.
+    q_before, q_options = _split_stem_and_options(content_question)
+    if q_options:
+        content_question = q_before
+        remainder = (q_options + ("\n" + remainder if remainder else "")).strip()
+
+    content_text_prompt, options_text = _split_stem_and_options(remainder)
+
+    choices = _resolve_choices(options_text, content_text_prompt)
     content_answer = CIRCLED_NUM.index(answer_symbol) + 1
 
-    return _make_question(difficulty, content_question, None, choices, content_answer, explanation or None)
+    return _make_question(difficulty, content_question, content_text_prompt or None,
+                           choices, content_answer, explanation or None)
 
 
 # ---------------------------------------------------------------------------

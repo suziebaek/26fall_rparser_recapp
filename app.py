@@ -6,7 +6,7 @@ import tempfile
 import pandas as pd
 import streamlit as st
 
-from parser import parse_chapter_map, parse_question_doc, match_cell_id
+from parser import parse_chapter_map, parse_question_doc, match_cell_id, match_cell_id_from_filename
 from xlsx_builder import build_workbook, WRAP_UP_COLUMNS
 from assets_data import TEMPLATE_XLSX_B64, CHAPTER_DEF_DOCX_B64
 
@@ -67,6 +67,10 @@ if run:
                 chapter_id, cell_id = match_cell_id(
                     header.get("chapter_title"), header.get("cell_name"), lookup
                 )
+
+                if not cell_id:
+                    valid_cell_ids = {c["cell_id"] for c in cells}
+                    chapter_id, cell_id = match_cell_id_from_filename(qf.name, level, valid_cell_ids)
 
                 if not cell_id:
                     unmatched.append({
