@@ -106,6 +106,12 @@ if run:
             with open(output_path, "rb") as f:
                 output_bytes = f.read()
 
+        first_name = os.path.splitext(question_files[0].name)[0]
+        if len(question_files) > 1:
+            output_filename = f"{first_name}_외{len(question_files) - 1}건.xlsx"
+        else:
+            output_filename = f"{first_name}.xlsx"
+
         st.session_state.result = {
             "chapters": chapters,
             "cells": cells,
@@ -113,6 +119,7 @@ if run:
             "unmatched": unmatched,
             "parse_warnings": parse_warnings,
             "output_bytes": output_bytes,
+            "output_filename": output_filename,
         }
 
 result = st.session_state.result
@@ -137,7 +144,7 @@ if result:
     st.download_button(
         "⬇️ 변환된 엑셀 다운로드",
         data=result["output_bytes"],
-        file_name="content_output.xlsx",
+        file_name=result["output_filename"],
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
