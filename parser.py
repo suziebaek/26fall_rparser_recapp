@@ -50,6 +50,215 @@ def _clean_explanation(after_answer_text):
     return explanation
 
 
+# ---------------------------------------------------------------------------
+# 굵게/기울임/밑줄 서식 보존
+#
+# docx 런(run) 단위의 서식을, 파싱 파이프라인 내내 안전하게 통과할 수 있는
+# 제어문자 마커로 감싸서 일반 문자열 안에 함께 실어 나른다. 이렇게 하면 기존의
+# 모든 정규식 기반 파싱(문항 경계 판별, 정답/해설 위치 찾기 등)은 "서식이 제거된
+# 클린 텍스트" 기준으로 100% 그대로 동작시키고, 최종적으로 필드 값을 뽑아낼 때만
+# 같은 위치에 대응하는 "서식 포함 텍스트"를 함께 복원한다.
+# ---------------------------------------------------------------------------
+
+BOLD_START, BOLD_END = "\x02", "\x03"
+ITALIC_START, ITALIC_END = "\x04", "\x05"
+UNDERLINE_START, UNDERLINE_END = "\x06", "\x07"
+
+_MARK_CHARS = {BOLD_START, BOLD_END, ITALIC_START, ITALIC_END, UNDERLINE_START, UNDERLINE_END}
+_START_MARKS = {BOLD_START, ITALIC_START, UNDERLINE_START}
+_END_MARKS = {BOLD_END, ITALIC_END, UNDERLINE_END}
+_MARK_PAIR = {BOLD_END: BOLD_START, ITALIC_END: ITALIC_START, UNDERLINE_END: UNDERLINE_START}
+
+
+def _strip_marks(text):
+    if not text:
+        return text
+    return "".join(ch for ch in text if ch not in _MARK_CHARS)
+
+
+def _mark_balanced(s):
+    stack = []
+    for ch in s:
+        if ch in _START_MARKS:
+            stack.append(ch)
+        elif ch in _END_MARKS:
+            if not stack or stack[-1] != _MARK_PAIR[ch]:
+                return False
+            stack.pop()
+    return not stack
+
+
+def _run_marked_text(run):
+    text = run.text
+    if not text:
+        return ""
+    s = text
+    if run.underline not in (None, False):
+        s = UNDERLINE_START + s + UNDERLINE_END
+    if run.italic:
+        s = ITALIC_START + s + ITALIC_END
+    if run.bold:
+        s = BOLD_START + s + BOLD_END
+    return s
+
+
+def _paragraph_marked_text(paragraph):
+    """단락 텍스트를 굵게/기울임/밑줄 서식 마커가 포함된 형태로 반환한다.
+    런 구성이 paragraph.text와 어긋나는 특수한 경우(하이퍼링크 등)에는
+    안전하게 서식 없는 원본 텍스트로 대체한다."""
+    parts = [_run_marked_text(r) for r in paragraph.runs]
+    marked = "".join(parts)
+    plain_from_runs = "".join(r.text for r in paragraph.runs)
+    if plain_from_runs != paragraph.text:
+        return paragraph.text
+    return marked
+
+
+def _split_marked_paragraph_lines(marked_text):
+    """단락의 마킹된 텍스트를 '\\n' 기준 줄 단위 (clean, marked) 쌍 리스트로 나눈다.
+    혹시 줄바꿈이 서식 런 내부를 가로질러 마커 짝이 깨지면 그 줄만 서식 없이 처리한다."""
+    result = []
+    for sub in marked_text.split("\n"):
+        sub = sub.strip()
+        if _mark_balanced(sub):
+            result.append((_strip_marks(sub), sub))
+        else:
+            clean_sub = _strip_marks(sub)
+            result.append((clean_sub, clean_sub))
+    return result
+
+
+def _build_index_map(clean_lines, marked_lines):
+    """전체 clean 텍스트("\\n".join(clean_lines))의 각 글자 인덱스가
+    전체 marked 텍스트("\\n".join(marked_lines))에서 몇 번째 위치인지 매핑한다."""
+    idx_map = []
+    marked_offset = 0
+    n = len(clean_lines)
+    for li in range(n):
+        cl = clean_lines[li]
+        ml = marked_lines[li]
+        mi = 0
+        for _ in cl:
+            while mi < len(ml) and ml[mi] in _MARK_CHARS:
+                mi += 1
+            idx_map.append(marked_offset + mi)
+            mi += 1
+        marked_offset += len(ml)
+        if li != n - 1:
+            idx_map.append(marked_offset)  # '\n' 구분자 위치
+            marked_offset += 1
+    idx_map.append(marked_offset)
+    return idx_map
+
+
+class _DualText:
+    """'서식 제거된 클린 텍스트'와 '서식 마커 포함 텍스트'를 함께 들고 다니며,
+    클린 텍스트 기준의 (start, end) 구간을 서식 포함 텍스트로 복원해주는 헬퍼."""
+
+    def __init__(self, clean_lines, marked_lines):
+        self.clean = "\n".join(clean_lines)
+        self.marked = "\n".join(marked_lines)
+        self._map = _build_index_map(clean_lines, marked_lines)
+
+    def marked_slice(self, start, end):
+        n = len(self.clean)
+        start = max(0, min(start, n))
+        end = max(0, min(end, n))
+        if start >= end:
+            return ""
+        m_start = self._map[start]
+        m_end = self._map[end]
+        # 구간 시작 직전에 열려있는 서식 시작 마커가 있으면 포함시킨다.
+        while m_start > 0 and self.marked[m_start - 1] in _START_MARKS:
+            m_start -= 1
+        raw = self.marked[m_start:m_end]
+        if _mark_balanced(raw):
+            return raw
+        # 구간 경계가 서식 런 중간을 가로질러 마커 짝이 깨지는 드문 경우엔
+        # 안전하게 서식 없는 텍스트로 대체한다.
+        return self.clean[start:end]
+
+
+def _range_strip(full, start, end):
+    seg = full[start:end]
+    l = len(seg) - len(seg.lstrip())
+    r = len(seg) - len(seg.rstrip())
+    return start + l, end - r
+
+
+def _find_first_circled_offset(text):
+    first_idx = None
+    for ch in CIRCLED_NUM:
+        idx = text.find(ch)
+        if idx != -1 and (first_idx is None or idx < first_idx):
+            first_idx = idx
+    return first_idx
+
+
+def _range_split_stem_and_options(full, start, end):
+    """(start,end) 구간에서 첫 원문자(①~⑤) 앞/뒤 구간을 (before_range, after_range)로 반환."""
+    seg = full[start:end]
+    idx = _find_first_circled_offset(seg)
+    if idx is None:
+        return _range_strip(full, start, end), (end, end)
+    split_pos = start + idx
+    return _range_strip(full, start, split_pos), (split_pos, end)
+
+
+def _range_split_circled(full, start, end, markers):
+    text = full[start:end]
+    positions = [i for i, ch in enumerate(text) if ch in markers]
+    if not positions:
+        return []
+    bounds = positions + [len(text)]
+    pieces = []
+    for i in range(len(positions)):
+        seg_start = bounds[i] + 1  # 마커 문자 자신은 제외
+        seg_end = bounds[i + 1]
+        seg_text = text[seg_start:seg_end]
+        l = len(seg_text) - len(seg_text.lstrip())
+        r = len(seg_text) - len(seg_text.rstrip())
+        s2, e2 = seg_start + l, seg_end - r
+        if s2 < e2:
+            pieces.append((start + s2, start + e2))
+    return pieces
+
+
+def _dual_resolve_choices(dual, options_range, passage_range):
+    full = dual.clean
+    choice_ranges = _range_split_circled(full, options_range[0], options_range[1], CIRCLED_NUM)
+
+    letter_map = {}
+    p_start, p_end = passage_range
+    if p_end > p_start:
+        passage_text = full[p_start:p_end]
+        offset = 0
+        for line in passage_text.split("\n"):
+            stripped = line.strip()
+            if stripped and stripped[0] in CIRCLED_LETTER:
+                lead = len(line) - len(line.lstrip())
+                seg_start = p_start + offset + lead + 1  # 원문자 1글자 제외
+                seg_end = p_start + offset + len(line.rstrip())
+                if seg_start < seg_end:
+                    letter_map[stripped[0]] = (seg_start, seg_end)
+            offset += len(line) + 1
+
+    resolved = []
+    for (cs, ce) in choice_ranges:
+        clean_val = full[cs:ce].replace("\u3000", " ")
+        if len(clean_val) == 1 and clean_val in CIRCLED_LETTER and clean_val in letter_map:
+            ls, le = letter_map[clean_val]
+            clean_final = full[ls:le].replace("\u3000", " ")
+            marked_final = dual.marked_slice(ls, le).replace("\u3000", " ")
+        else:
+            clean_final = clean_val
+            marked_final = dual.marked_slice(cs, ce).replace("\u3000", " ")
+        resolved.append(marked_final or clean_final or None)
+    while len(resolved) < 5:
+        resolved.append(None)
+    return resolved
+
+
 def parse_chapter_map(docx_path, level="H"):
     """FG_H_챕터.docx 형식(CHAPTER NN 제목 / CELL N 이름)을 파싱해서
     chapter/cell 레코드 목록과, (챕터제목, 셀이름) -> ids 매핑 딕셔너리를 반환한다."""
@@ -160,28 +369,31 @@ def match_cell_id_from_filename(filename, level, valid_cell_ids):
 
 def parse_question_doc(docx_path):
     """문제은행 docx 파일 하나를 파싱해서 {'header': {...}, 'questions': [...]} 반환.
-    '생성 정보:' 헤더가 있는 정형 포맷과, 그렇지 않은 자유 포맷을 모두 지원한다."""
+    '생성 정보:' 헤더가 있는 정형 포맷과, 그렇지 않은 자유 포맷을 모두 지원한다.
+    문항 텍스트(지시문/지문/보기)는 원본의 굵게·기울임·밑줄 서식을 보존해서 담는다."""
     doc = Document(docx_path)
-    paragraphs = [p.text for p in doc.paragraphs]
+    para_marked = [_paragraph_marked_text(p) for p in doc.paragraphs]
+    paragraphs_clean = [_strip_marks(t) for t in para_marked]
 
     has_legacy_marker = any(
-        re.match(r"^생성\s*정보\s*[:：]", p.strip()) for p in paragraphs if p.strip()
+        re.match(r"^생성\s*정보\s*[:：]", p.strip()) for p in paragraphs_clean if p.strip()
     )
     if has_legacy_marker:
-        return _parse_legacy_format(paragraphs)
-    return _parse_freeform_format(paragraphs)
+        return _parse_legacy_format(para_marked)
+    return _parse_freeform_format(para_marked)
 
 
 # ---------------------------------------------------------------------------
 # 정형 포맷: '생성 정보: 챕터 > 셀 > 설명' + '문제 N.' 블록 단위
 # ---------------------------------------------------------------------------
 
-def _parse_legacy_format(paragraphs):
+def _parse_legacy_format(para_marked):
     header = {"chapter_title": None, "cell_name": None, "sub_desc": None}
     questions = []
     cur_difficulty = None
 
-    for text in paragraphs:
+    for marked in para_marked:
+        text = _strip_marks(marked)
         if not text.strip():
             continue
 
@@ -205,50 +417,69 @@ def _parse_legacy_format(paragraphs):
             continue
 
         if re.match(r"^문제\s*\d+", text) or re.search(r"문제\s*\d+\.", text):
-            q = _parse_legacy_question(text, cur_difficulty)
+            q = _parse_legacy_question(text, marked, cur_difficulty)
             if q:
                 questions.append(q)
 
     return {"header": header, "questions": questions, "warnings": []}
 
 
-def _strip_review_flag(text):
-    """🚨 육안 검수 요망 플래그 블록을 제거하고 '문제 N.' 부터 시작하는 본문만 남긴다."""
-    m = re.search(r"문제\s*\d+\.", text)
-    if not m:
-        return text
-    return text[m.start():]
+def _parse_legacy_question(raw_text, raw_marked, difficulty):
+    dual = _DualText([raw_text], [raw_marked])
+    full = dual.clean
 
+    m0 = re.search(r"문제\s*\d+\.", full)
+    scan_start = m0.start() if m0 else 0
 
-def _parse_legacy_question(raw_text, difficulty):
-    text = _strip_review_flag(raw_text).strip()
-    text = text.rstrip("-").strip()
+    text_start, text_end = _range_strip(full, scan_start, len(full))
+    seg = full[text_start:text_end].rstrip("-").rstrip()
+    text_end = text_start + len(seg)
 
-    m = re.match(r"^문제\s*\d+\.\s*\n?(.*)", text, re.S)
+    m = re.match(r"^문제\s*\d+\.\s*\n?", full[text_start:text_end])
     if not m:
         return None
-    body = m.group(1)
+    body_start = text_start + m.end()
+    body_end = text_end
 
-    m = re.search(r"정답\s*[:：]\s*\n?\s*([①②③④⑤])", body)
-    answer_symbol = m.group(1) if m else None
-    question_and_choices = body[: m.start()].strip() if m else body
+    m2 = re.search(r"정답\s*[:：]\s*\n?\s*([①②③④⑤])", full[body_start:body_end])
+    if m2:
+        answer_symbol = m2.group(1)
+        qc_start, qc_end = _range_strip(full, body_start, body_start + m2.start())
+        explanation = _clean_explanation(full[body_start + m2.end():body_end])
+    else:
+        answer_symbol = None
+        qc_start, qc_end = body_start, body_end
+        explanation = ""
 
-    explanation = ""
-    if m:
-        after_answer = body[m.end():]
-        explanation = _clean_explanation(after_answer)
+    qc_text = full[qc_start:qc_end]
+    dn = qc_text.find("\n\n")
+    if dn == -1:
+        cq_start, cq_end = qc_start, qc_end
+        rem_start, rem_end = qc_end, qc_end
+    else:
+        cq_start, cq_end = qc_start, qc_start + dn
+        rem_start, rem_end = qc_start + dn + 2, qc_end
+    cq_start, cq_end = _range_strip(full, cq_start, cq_end)
+    rem_start, rem_end = _range_strip(full, rem_start, rem_end)
 
-    parts = question_and_choices.split("\n\n", 1)
-    content_question = parts[0].strip()
-    remainder = parts[1].strip() if len(parts) > 1 else ""
+    content_text_prompt_range, options_range = _range_split_stem_and_options(full, rem_start, rem_end)
 
-    content_text_prompt, options_text = _split_stem_and_options(remainder)
-    content_text_prompt = re.sub(r"^\(A\)\s*/\s*\(B\)\s*/\s*\(C\)\s*$", "", content_text_prompt, flags=re.M).strip()
+    ct_clean = re.sub(
+        r"^\(A\)\s*/\s*\(B\)\s*/\s*\(C\)\s*$", "",
+        full[content_text_prompt_range[0]:content_text_prompt_range[1]], flags=re.M
+    ).strip()
+    ct_marked = re.sub(
+        r"^\(A\)\s*/\s*\(B\)\s*/\s*\(C\)\s*$", "",
+        dual.marked_slice(*content_text_prompt_range), flags=re.M
+    ).strip()
+    if not _mark_balanced(ct_marked):
+        ct_marked = ct_clean
 
-    choices = _resolve_choices(options_text, content_text_prompt)
+    content_question = dual.marked_slice(cq_start, cq_end)
+    choices = _dual_resolve_choices(dual, options_range, content_text_prompt_range)
     content_answer = CIRCLED_NUM.index(answer_symbol) + 1 if answer_symbol else None
 
-    return _make_question(difficulty, content_question, content_text_prompt or None,
+    return _make_question(difficulty, content_question, ct_marked or None,
                            choices, content_answer, explanation or None)
 
 
@@ -259,29 +490,32 @@ def _parse_legacy_question(raw_text, difficulty):
 #   1) 이미 '정답'까지 다 나온 블록 뒤에 빈 줄이 나오면 그 지점에서 끊는다.
 #      (지시문↔지문 사이, 지문↔보기 사이의 빈 줄은 아직 '정답'이 안 나왔으므로 끊지 않는다)
 #   2) 정답까지 다 나온 상태에서 "N." 로 시작하는 새 번호가 나오면 (빈 줄이 없어도) 끊는다.
-# 예전에는 '~것은?' / '~고르시오.' 로 끝나는 줄만 새 문항 시작으로 인식했는데,
-# '~몇 개인가?' / '~문장은?' 처럼 다른 어미로 끝나는 지시문은 놓쳐서 두 문항이 하나로
-# 합쳐지고, 그 결과 뒤 문항의 정답/해설이 앞 문항 설명에 파묻혀 통째로 유실되는 문제가 있었다.
 # ---------------------------------------------------------------------------
 
 ANSWER_MARK_RE = re.compile(r"정답")
 NEW_NUMBERED_STEM_RE = re.compile(r"^\d+\.\s*\S")
 
 
-def _parse_freeform_format(paragraphs):
-    raw_lines = []
-    for p in paragraphs:
-        for sub in p.split("\n"):
-            raw_lines.append(sub.strip())
+def _strip_marker_prefix_chars(marked_line, clean_prefix_len):
+    """marked_line에서, 클린 텍스트 기준 앞의 clean_prefix_len글자(예: '1. ' 번호 접두)를
+    서식 마커를 다치지 않게 제거한다."""
+    clean_line = _strip_marks(marked_line)
+    d = _DualText([clean_line], [marked_line])
+    return d.marked_slice(clean_prefix_len, len(clean_line))
 
-    # 맨 앞의 빈 줄은 제거하고, 첫 실제 줄을 셀 이름(header)로 사용한다.
-    while raw_lines and not raw_lines[0]:
-        raw_lines.pop(0)
 
-    if not raw_lines:
+def _parse_freeform_format(para_marked):
+    raw_pairs = []  # (clean_line, marked_line)
+    for p in para_marked:
+        raw_pairs.extend(_split_marked_paragraph_lines(p))
+
+    while raw_pairs and not raw_pairs[0][0]:
+        raw_pairs.pop(0)
+
+    if not raw_pairs:
         return {"header": {"chapter_title": None, "cell_name": None, "sub_desc": None}, "questions": [], "warnings": []}
 
-    first_line = raw_lines[0]
+    first_line = raw_pairs[0][0]
     looks_like_cell_name = not (
         DIFF_RE.match(first_line)
         or NEW_NUMBERED_STEM_RE.match(first_line)
@@ -289,26 +523,26 @@ def _parse_freeform_format(paragraphs):
     )
     if looks_like_cell_name:
         header = {"chapter_title": None, "cell_name": first_line, "sub_desc": None}
-        body_lines = raw_lines[1:]
+        body_pairs = raw_pairs[1:]
     else:
         # 첫 줄이 셀 이름이 아니라 난이도/문제 번호로 곧장 시작하는 문서.
         # 셀 이름으로 잘못 소비하지 않고(그러면 난이도 마커까지 유실된다) 그대로 본문으로 취급한다.
         header = {"chapter_title": None, "cell_name": None, "sub_desc": None}
-        body_lines = raw_lines
+        body_pairs = raw_pairs
 
     blocks = []
     cur_difficulty = None
-    current_lines = []
+    current_pairs = []
     seen_answer = False
 
     def flush():
         nonlocal seen_answer
-        if current_lines:
-            blocks.append((cur_difficulty, list(current_lines)))
-            current_lines.clear()
+        if current_pairs:
+            blocks.append((cur_difficulty, list(current_pairs)))
+            current_pairs.clear()
         seen_answer = False
 
-    for raw_line in body_lines:
+    for raw_line, marked_line in body_pairs:
         if not raw_line:
             # 정답까지 다 나온 뒤의 빈 줄만 문항 경계로 취급한다.
             if seen_answer:
@@ -326,28 +560,33 @@ def _parse_freeform_format(paragraphs):
             continue
 
         # 정답까지 다 나온 상태에서 새 번호("N.")가 시작되면 빈 줄이 없어도 문항 경계로 취급한다.
-        if seen_answer and current_lines and NEW_NUMBERED_STEM_RE.match(raw_line):
+        if seen_answer and current_pairs and NEW_NUMBERED_STEM_RE.match(raw_line):
             flush()
 
-        line = re.sub(r"^\d+\.\s*", "", raw_line)
+        num_m = re.match(r"^\d+\.\s*", raw_line)
+        if num_m:
+            clean_line = raw_line[num_m.end():]
+            marked_line = _strip_marker_prefix_chars(marked_line, num_m.end())
+        else:
+            clean_line = raw_line
 
         # 안전장치: 정답까지 나온 상태에서 옛 방식대로 지시문 종결 어미를 만나도 경계로 취급한다.
-        if seen_answer and current_lines and STEM_END_RE.search(line):
+        if seen_answer and current_pairs and STEM_END_RE.search(clean_line):
             flush()
 
-        current_lines.append(line)
+        current_pairs.append((clean_line, marked_line))
         if ANSWER_MARK_RE.search(raw_line):
             seen_answer = True
     flush()
 
     questions = []
     warnings = []
-    for difficulty, blines in blocks:
-        q = _parse_freeform_block(blines, difficulty)
+    for difficulty, pairs in blocks:
+        q = _parse_freeform_block(pairs, difficulty)
         if q:
             questions.append(q)
         else:
-            preview = " ".join(blines)[:40]
+            preview = " ".join(c for c, _ in pairs)[:40]
             warnings.append(f"정답 표기를 찾을 수 없어 제외된 문항: \"{preview}...\"")
 
     return {"header": header, "questions": questions, "warnings": warnings}
@@ -356,92 +595,57 @@ def _parse_freeform_format(paragraphs):
 def _parse_freeform_block(blines, difficulty):
     # (A)/(B)/(C) 라벨만 있는 줄(예: "(A)                          (B)")은 노이즈이므로 제거
     label_only_re = re.compile(r"^\(A\)\s*(\(B\)\s*)?(\(C\)\s*)?$")
-    blines = [ln for ln in blines if not label_only_re.match(ln.strip())]
+    blines = [(c, m) for c, m in blines if not label_only_re.match(c.strip())]
+    if not blines:
+        return None
 
-    text = "\n".join(blines).strip()
+    clean_lines = [c for c, _ in blines]
+    marked_lines = [m for _, m in blines]
+    dual = _DualText(clean_lines, marked_lines)
+    full = dual.clean
 
-    m = re.search(r"정답\s*[:：]\s*\n?\s*([①②③④⑤])", text)
+    m = re.search(r"정답\s*[:：]\s*\n?\s*([①②③④⑤])", full)
     if not m:
         return None
-    stem_and_options = text[: m.start()].strip()
-    after = text[m.end():]
+    stem_start, stem_end = _range_strip(full, 0, m.start())
     answer_symbol = m.group(1)
 
-    explanation = _clean_explanation(after)
+    explanation = _clean_explanation(full[m.end():])
 
     # 첫 줄은 지시문(content_question), 그 다음 줄부터 첫 원문자(①②③...) 직전까지는
-    # 지문/본문(content_text_prompt)이다. 지금까지는 이 둘을 나누지 않고 통째로
-    # content_question에 넣고 있어서 content_text_prompt가 항상 비어 있었다.
-    stem_lines = stem_and_options.split("\n")
-    content_question = stem_lines[0].strip()
-    remainder = "\n".join(stem_lines[1:]).strip()
+    # 지문/본문(content_text_prompt)이다.
+    stem_text = full[stem_start:stem_end]
+    nl = stem_text.find("\n")
+    if nl == -1:
+        cq_raw_start, cq_raw_end = stem_start, stem_end
+        rem_raw_start, rem_raw_end = stem_end, stem_end
+    else:
+        cq_raw_start, cq_raw_end = stem_start, stem_start + nl
+        rem_raw_start, rem_raw_end = stem_start + nl + 1, stem_end
+
+    cq_start, cq_end = _range_strip(full, cq_raw_start, cq_raw_end)
 
     # 지문 없이 지시문 줄 자체에 보기(①②③...)까지 이어 붙어 있는 경우를 보정한다.
-    q_before, q_options = _split_stem_and_options(content_question)
-    if q_options:
-        content_question = q_before
-        remainder = (q_options + ("\n" + remainder if remainder else "")).strip()
+    cq_text = full[cq_start:cq_end]
+    q_idx = _find_first_circled_offset(cq_text)
+    if q_idx is not None:
+        split_pos = cq_start + q_idx
+        cq_start, cq_end = _range_strip(full, cq_start, split_pos)
+        content_source_start, content_source_end = split_pos, rem_raw_end
+    else:
+        content_source_start, content_source_end = _range_strip(full, rem_raw_start, rem_raw_end)
 
-    content_text_prompt, options_text = _split_stem_and_options(remainder)
+    content_text_prompt_range, options_range = _range_split_stem_and_options(
+        full, content_source_start, content_source_end
+    )
 
-    choices = _resolve_choices(options_text, content_text_prompt)
+    content_question = dual.marked_slice(cq_start, cq_end)
+    content_text_prompt = dual.marked_slice(*content_text_prompt_range)
+    choices = _dual_resolve_choices(dual, options_range, content_text_prompt_range)
     content_answer = CIRCLED_NUM.index(answer_symbol) + 1
 
     return _make_question(difficulty, content_question, content_text_prompt or None,
                            choices, content_answer, explanation or None)
-
-
-# ---------------------------------------------------------------------------
-# 공통 헬퍼
-# ---------------------------------------------------------------------------
-
-def _split_stem_and_options(text):
-    """텍스트에서 첫 원문자(①~⑤)가 나오는 지점을 기준으로 (보기/지문, 보기이후) 를 분리."""
-    first_idx = None
-    for ch in CIRCLED_NUM:
-        idx = text.find(ch)
-        if idx != -1 and (first_idx is None or idx < first_idx):
-            first_idx = idx
-    if first_idx is None:
-        return text.strip(), ""
-    return text[:first_idx].strip(), text[first_idx:]
-
-
-def _resolve_choices(options_text, passage_text):
-    choices = _split_circled(options_text, CIRCLED_NUM)
-
-    letter_map = {}
-    if passage_text:
-        for line in passage_text.split("\n"):
-            line = line.strip()
-            if line and line[0] in CIRCLED_LETTER:
-                letter_map[line[0]] = line[1:].strip()
-
-    resolved = []
-    for c in choices:
-        c = c.strip()
-        if len(c) == 1 and c in CIRCLED_LETTER and c in letter_map:
-            resolved.append(letter_map[c])
-        else:
-            resolved.append(c)
-    while len(resolved) < 5:
-        resolved.append(None)
-    return resolved
-
-
-def _split_circled(text, markers):
-    if not text:
-        return []
-    pattern = "(?=[" + "".join(markers) + "])"
-    pieces = [p.strip() for p in re.split(pattern, text) if p.strip()]
-    out = []
-    for p in pieces:
-        if p and p[0] in markers:
-            p = p[1:].strip()
-        p = p.replace("\u3000", " ").strip()
-        if p:
-            out.append(p)
-    return out
 
 
 def _make_question(difficulty, content_question, content_text_prompt, choices, content_answer, explanation):
