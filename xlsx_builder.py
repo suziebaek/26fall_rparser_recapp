@@ -1,6 +1,13 @@
 import copy
 
 from openpyxl import load_workbook
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
+
+from parser import (
+    BOLD_START, BOLD_END, ITALIC_START, ITALIC_END, UNDERLINE_START, UNDERLINE_END,
+    _MARK_CHARS,
+)
 
 WRAP_UP_COLUMNS = [
     "cell_id", "difficulty", "level_scope", "question_type", "content_question",
@@ -12,6 +19,83 @@ WRAP_UP_COLUMNS = [
 
 CHAPTER_COLUMNS = ["chapter_id", "level", "chapter_no", "title", "textbook_pages"]
 CELL_COLUMNS = ["cell_id", "chapter_id", "cell_order", "name", "description", "level"]
+
+# parser.py가 워드 문서에서 굵게/기울임/밑줄 서식이 있는 구간을 감싸 넣는 마커.
+# 여기서는 그 마커를 실제 엑셀 셀의 서식(rich text)으로 되돌려 쓴다.
+_MARK_INFO = {
+    BOLD_START: ("b", True), BOLD_END: ("b", False),
+    ITALIC_START: ("i", True), ITALIC_END: ("i", False),
+    UNDERLINE_START: ("u", True), UNDERLINE_END: ("u", False),
+}
+
+
+def _segments_from_marked(text):
+    """마커 포함 문자열을 (부분 텍스트, {b,i,u} 서식상태) 세그먼트 리스트로 변환."""
+    segments = []
+    buf = []
+    state = {"b": False, "i": False, "u": False}
+    for ch in text:
+        info = _MARK_INFO.get(ch)
+        if info is None:
+            buf.append(ch)
+            continue
+        if buf:
+            segments.append(("".join(buf), dict(state)))
+            buf = []
+        key, val = info
+        state[key] = val
+    if buf:
+        segments.append(("".join(buf), dict(state)))
+    return segments
+
+
+def _base_font_kwargs(font):
+    kwargs = {}
+    if font is None:
+        return kwargs
+    if font.name:
+        kwargs["rFont"] = font.name
+    if font.sz:
+        kwargs["sz"] = font.sz
+    if font.color is not None:
+        try:
+            if font.color.type == "rgb" and font.color.rgb:
+                kwargs["color"] = font.color.rgb
+        except Exception:
+            pass
+    return kwargs
+
+
+def _to_cell_value(value, base_font):
+    """value에 서식 마커가 있으면 엑셀 rich text(CellRichText)로 변환하고,
+    없으면 원래 값을 그대로 돌려준다."""
+    if not isinstance(value, str) or not any(ch in _MARK_CHARS for ch in value):
+        return value
+
+    segments = _segments_from_marked(value)
+    base_kwargs = _base_font_kwargs(base_font)
+    parts = []
+    has_format = False
+    for text, state in segments:
+        if not text:
+            continue
+        kwargs = dict(base_kwargs)
+        if state["b"]:
+            kwargs["b"] = True
+            has_format = True
+        if state["i"]:
+            kwargs["i"] = True
+            has_format = True
+        if state["u"]:
+            kwargs["u"] = "single"
+            has_format = True
+        if kwargs:
+            parts.append(TextBlock(InlineFont(**kwargs), text))
+        else:
+            parts.append(text)
+    if not has_format:
+        return "".join(t for t, _ in segments)
+    return CellRichText(*parts)
 
 
 def _header_map(ws):
@@ -64,7 +148,8 @@ def _write_rows(ws, records):
         for col_name, value in record.items():
             col_idx = header_to_col.get(col_name)
             if col_idx:
-                ws.cell(row=i, column=col_idx, value=value)
+                base_font = row_style.get(col_idx, {}).get("font")
+                ws.cell(row=i, column=col_idx, value=_to_cell_value(value, base_font))
         for col_idx in range(1, max_col + 1):
             _apply_style(ws.cell(row=i, column=col_idx), row_style[col_idx])
         if row_height is not None:
