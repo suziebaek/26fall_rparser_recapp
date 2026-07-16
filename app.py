@@ -6,7 +6,10 @@ import tempfile
 import pandas as pd
 import streamlit as st
 
-from parser import parse_chapter_map, parse_question_doc, match_cell_id, match_cell_id_from_filename
+from parser import (
+    parse_chapter_map, parse_question_doc, match_cell_id, match_cell_id_from_filename,
+    _strip_marks,
+)
 from xlsx_builder import build_workbook, WRAP_UP_COLUMNS
 from assets_data import TEMPLATE_XLSX_B64, CHAPTER_DEF_DOCX_B64
 
@@ -138,7 +141,12 @@ if result:
         st.dataframe(pd.DataFrame(result["parse_warnings"]), use_container_width=True)
 
     st.subheader("wrap_up_item 미리보기")
-    df = pd.DataFrame(result["wrap_up_rows"])
+    st.caption("굵게·기울임·밑줄 서식은 미리보기 표에는 표시되지 않지만, 다운로드한 엑셀 파일에는 그대로 반영됩니다.")
+    preview_rows = [
+        {k: (_strip_marks(v) if isinstance(v, str) else v) for k, v in row.items()}
+        for row in result["wrap_up_rows"]
+    ]
+    df = pd.DataFrame(preview_rows)
     st.dataframe(df, use_container_width=True)
 
     st.download_button(
