@@ -495,6 +495,13 @@ def _parse_legacy_question(raw_text, raw_marked, difficulty):
 ANSWER_MARK_RE = re.compile(r"정답")
 NEW_NUMBERED_STEM_RE = re.compile(r"^\d+\.\s*\S")
 
+# '정답: ③' 이나 '해설:' 처럼, 그 줄 자체에는 실제 해설 본문이 없고 라벨만 있는 줄.
+# 이런 줄 바로 다음에 빈 줄이 오더라도, 아직 진짜 해설 내용이 나오기 전이므로 문항이
+# 끝난 것으로 보지 않는다(빈 줄 하나를 사이에 두고 해설 본문이 이어지는 문서가 있음).
+_BARE_LABEL_LINE_RE = re.compile(
+    r"^(정답\s*[:：]\s*[①②③④⑤]?|해설\s*[:：]?|\[?\s*정답\s*(및|/)?\s*해설\s*\]?\s*[:：]?)\s*$"
+)
+
 
 def _strip_marker_prefix_chars(marked_line, clean_prefix_len):
     """marked_line에서, 클린 텍스트 기준 앞의 clean_prefix_len글자(예: '1. ' 번호 접두)를
@@ -534,18 +541,21 @@ def _parse_freeform_format(para_marked):
     cur_difficulty = None
     current_pairs = []
     seen_answer = False
+    last_bare_label = False
 
     def flush():
-        nonlocal seen_answer
+        nonlocal seen_answer, last_bare_label
         if current_pairs:
             blocks.append((cur_difficulty, list(current_pairs)))
             current_pairs.clear()
         seen_answer = False
+        last_bare_label = False
 
     for raw_line, marked_line in body_pairs:
         if not raw_line:
-            # 정답까지 다 나온 뒤의 빈 줄만 문항 경계로 취급한다.
-            if seen_answer:
+            # 정답까지 다 나온 뒤의 빈 줄만 문항 경계로 취급한다. 단, 바로 앞 줄이
+            # '정답: ③' / '해설:' 처럼 라벨만 있는 줄이면 아직 해설 본문 전이므로 끊지 않는다.
+            if seen_answer and not last_bare_label:
                 flush()
             continue
 
@@ -577,6 +587,7 @@ def _parse_freeform_format(para_marked):
         current_pairs.append((clean_line, marked_line))
         if ANSWER_MARK_RE.search(raw_line):
             seen_answer = True
+        last_bare_label = bool(_BARE_LABEL_LINE_RE.match(clean_line))
     flush()
 
     questions = []
