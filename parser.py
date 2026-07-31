@@ -495,12 +495,18 @@ def _parse_legacy_question(raw_text, raw_marked, difficulty):
 ANSWER_MARK_RE = re.compile(r"정답")
 NEW_NUMBERED_STEM_RE = re.compile(r"^\d+\.\s*\S")
 
-# '정답: ③' 이나 '해설:' 처럼, 그 줄 자체에는 실제 해설 본문이 없고 라벨만 있는 줄.
-# 이런 줄 바로 다음에 빈 줄이 오더라도, 아직 진짜 해설 내용이 나오기 전이므로 문항이
-# 끝난 것으로 보지 않는다(빈 줄 하나를 사이에 두고 해설 본문이 이어지는 문서가 있음).
-_BARE_LABEL_LINE_RE = re.compile(
-    r"^(정답\s*[:：]\s*[①②③④⑤]?|해설\s*[:：]?|\[?\s*정답\s*(및|/)?\s*해설\s*\]?\s*[:：]?)\s*$"
-)
+# 새 문항이 시작되는 줄은 대부분 이런 말로 열린다. 번호도 없고 '것은/것을/고르시오'로
+# 끝나지도 않는(예: '~문장은?') 지시문의 경계를 빈 줄 너머로 미리 내다볼 때 쓰는 보조 신호.
+_LIKELY_NEW_QUESTION_START_RE = re.compile(r"^(다음|밑줄|주어진|위)\b")
+
+
+def _looks_like_new_question(line):
+    return bool(
+        DIFF_RE.match(line)
+        or NEW_NUMBERED_STEM_RE.match(line)
+        or STEM_END_RE.search(line)
+        or _LIKELY_NEW_QUESTION_START_RE.match(line)
+    )
 
 
 def _strip_marker_prefix_chars(marked_line, clean_prefix_len):
@@ -541,32 +547,43 @@ def _parse_freeform_format(para_marked):
     cur_difficulty = None
     current_pairs = []
     seen_answer = False
-    last_bare_label = False
 
     def flush():
-        nonlocal seen_answer, last_bare_label
+        nonlocal seen_answer
         if current_pairs:
             blocks.append((cur_difficulty, list(current_pairs)))
             current_pairs.clear()
         seen_answer = False
-        last_bare_label = False
 
-    for raw_line, marked_line in body_pairs:
+    n = len(body_pairs)
+    i = 0
+    while i < n:
+        raw_line, marked_line = body_pairs[i]
+
         if not raw_line:
-            # 정답까지 다 나온 뒤의 빈 줄만 문항 경계로 취급한다. 단, 바로 앞 줄이
-            # '정답: ③' / '해설:' 처럼 라벨만 있는 줄이면 아직 해설 본문 전이므로 끊지 않는다.
-            if seen_answer and not last_bare_label:
-                flush()
+            # 정답까지 다 나온 뒤의 빈 줄은, 그 너머의 다음 실제 내용이 '새 문항처럼
+            # 보일 때만' 문항 경계로 취급한다. 해설이 여러 문단(빈 줄로 구분)에 걸쳐
+            # 이어지는 문서에서 중간에 잘리지 않도록 하기 위함이다.
+            if seen_answer and current_pairs:
+                j = i
+                while j < n and not body_pairs[j][0]:
+                    j += 1
+                if j < n and _looks_like_new_question(body_pairs[j][0]):
+                    flush()
+            i += 1
             continue
 
         m = DIFF_RE.match(raw_line)
         if m:
             flush()
             cur_difficulty = DIFFICULTY_MAP[m.group(1)]
+            i += 1
             continue
         if PURE_NUM_MARKER_RE.match(raw_line):
+            i += 1
             continue
         if ANSWER_HEADING_RE.match(raw_line):
+            i += 1
             continue
 
         # 정답까지 다 나온 상태에서 새 번호("N.")가 시작되면 빈 줄이 없어도 문항 경계로 취급한다.
@@ -580,14 +597,15 @@ def _parse_freeform_format(para_marked):
         else:
             clean_line = raw_line
 
-        # 안전장치: 정답까지 나온 상태에서 옛 방식대로 지시문 종결 어미를 만나도 경계로 취급한다.
-        if seen_answer and current_pairs and STEM_END_RE.search(clean_line):
+        # 안전장치: 정답까지 나온 상태에서 지시문 종결 어미(또는 새 문항 시작 어구)를
+        # 만나면(빈 줄이 없어도) 경계로 취급한다.
+        if seen_answer and current_pairs and _looks_like_new_question(clean_line):
             flush()
 
         current_pairs.append((clean_line, marked_line))
         if ANSWER_MARK_RE.search(raw_line):
             seen_answer = True
-        last_bare_label = bool(_BARE_LABEL_LINE_RE.match(clean_line))
+        i += 1
     flush()
 
     questions = []
